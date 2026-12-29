@@ -142,39 +142,62 @@ with t_chg:
 
 with t_vis:
     a, b = st.columns(2)
-    states = a.multiselect("States (empty means all)", list(d.Negeri.unique()))
+    one = a.selectbox("State", ["All states"] + list(d.Negeri.unique()))
     after = b.radio("Compare today with", ["Phase 1", "Phase 2"], index=1, horizontal=True)
-    v = d[d.Negeri.isin(states)] if states else d
-    v = v.assign(Change=v[after] - v["PPKP now"],
-                 Result=np.select([v[after] > v["PPKP now"], v[after] < v["PPKP now"]], ["Gains", "Loses"], "No change"))
+    v = d.copy()
+    in_state = v.groupby("Negeri")[["Workload %", "PPKP now", after]].transform("sum")
+    v["Share of state workload %"] = v["Workload %"] / in_state["Workload %"] * 100
+    v["Share of state posts today %"] = v["PPKP now"] / in_state["PPKP now"] * 100
+    v["Change (PPKP)"] = v[after] - v["PPKP now"]
+    v["Change (%)"] = (v["Change (PPKP)"] / v["PPKP now"].where(v["PPKP now"] > 0) * 100).round(1)
+    v["Result"] = np.select([v["Change (PPKP)"] > 0, v["Change (PPKP)"] < 0], ["Gains", "Loses"], "No change")
+    ideal = v["Share of state workload %"] / 100 * in_state["PPKP now"]
+    if one != "All states":
+        v = v[v.Negeri == one]
     colour = alt.Color("Result:N", scale=alt.Scale(domain=["Gains", "Loses", "No change"], range=["#1b7f5a", "#c0504d", "#a6a6a6"]))
-    a, b, c = st.columns(3)
-    a.metric("Districts gaining", int((v.Change > 0).sum()))
-    b.metric("Districts losing", int((v.Change < 0).sum()))
-    c.metric("PPKP who would move", int(v.Change.clip(lower=0).sum()))
 
-    st.subheader("Are posts closer to workload?")
-    ideal = d["Workload %"] / d.groupby("Negeri")["Workload %"].transform("sum") * d.groupby("Negeri")["PPKP now"].transform("sum")
+    st.subheader("1. Today: does each district's share of posts match its share of workload?")
+    top = float(max(v["Share of state workload %"].max(), v["Share of state posts today %"].max()))
+    line = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(strokeDash=[4, 4], color="grey").encode(x="x:Q", y="y:Q")
+    dots = alt.Chart(v).mark_circle(size=80).encode(
+        x=alt.X("Share of state workload %:Q"), y=alt.Y("Share of state posts today %:Q"), color=colour,
+        tooltip=["Negeri", "Daerah", "Share of state workload %", "Share of state posts today %", "PPKP now", after])
+    st.altair_chart((line + dots).interactive(), width="stretch")
+    st.caption("On the line: posts match workload. Below it: fewer posts than workload suggests. Above it: more. Colour shows what changes.")
+
+    st.subheader("2. What changes, state by state")
+    g = d.assign(Gained=(d[after] - d["PPKP now"]).clip(lower=0), Lost=(d[after] - d["PPKP now"]).clip(upper=0))
+    g = g.groupby("Negeri", as_index=False)[["Gained", "Lost"]].sum().melt("Negeri", var_name="Direction", value_name="PPKP")
+    st.altair_chart(alt.Chart(g).mark_bar().encode(
+        x=alt.X("PPKP:Q", axis=alt.Axis(tickMinStep=1, format="d")), y=alt.Y("Negeri:N", title=None),
+        color=alt.Color("Direction:N", scale=alt.Scale(domain=["Gained", "Lost"], range=["#1b7f5a", "#c0504d"])),
+        tooltip=["Negeri", "Direction", "PPKP"]), width="stretch")
+    st.caption("Gains and losses inside each state cancel out. All states are shown here.")
+
+    st.subheader("3. Which districts change")
+    unit = st.radio("Show change as", ["Change (PPKP)", "Change (%)"], horizontal=True)
+    m = v[v["Change (PPKP)"] != 0]
+    if m.empty:
+        st.info("No district changes here. Phase 1 only affects states with a district below the minimum.")
+    else:
+        axis = alt.Axis(tickMinStep=1, format="d") if unit == "Change (PPKP)" else alt.Axis()
+        st.altair_chart(alt.Chart(m).mark_bar().encode(
+            x=alt.X(f"{unit}:Q", axis=axis), y=alt.Y("Daerah:N", sort="-x", title=None), color=colour,
+            tooltip=["Negeri", "Daerah", "PPKP now", after, "Change (PPKP)", "Change (%)"]
+        ).properties(height=max(150, 20 * len(m))), width="stretch")
+
+    st.subheader("4. Before and after")
+    if one == "All states":
+        st.info("Choose a state at the top to compare its districts.")
+    else:
+        long = v.melt(["Daerah"], ["PPKP now", after], "Stage", "PPKP")
+        st.altair_chart(alt.Chart(long).mark_bar().encode(
+            x=alt.X("Daerah:N", title=None), xOffset=alt.XOffset("Stage:N", sort=["PPKP now", after]),
+            y="PPKP:Q", color=alt.Color("Stage:N", sort=["PPKP now", after]), tooltip=["Daerah", "Stage", "PPKP"]), width="stretch")
+
+    st.subheader("5. Result: how many posts are still mismatched?")
     gap = pd.DataFrame({"Stage": ["Today", "Phase 1", "Phase 2"],
-                        "Posts out of line": [round((d[k] - ideal)[v.index].abs().sum() / 2) for k in ["PPKP now", "Phase 1", "Phase 2"]]})
-    st.altair_chart(alt.Chart(gap).mark_bar().encode(x=alt.X("Stage:N", sort=None), y="Posts out of line:Q", tooltip=list(gap.columns)), width="stretch")
-    st.caption("Half the total distance between each district's PPKP and a pure workload split within its state, without minimum or limits. Lower is closer.")
-
-    st.subheader("Change by district")
-    moved_v = v[v.Change != 0]
-    st.altair_chart(alt.Chart(moved_v).mark_bar().encode(
-        x="Change:Q", y=alt.Y("Daerah:N", sort="-x", title=None), color=colour,
-        tooltip=["Negeri", "Daerah", "PPKP now", after, "Change"]).properties(height=max(200, 18 * len(moved_v))), width="stretch")
-
-    st.subheader("Today and after, district by district")
-    long = v.melt(["Negeri", "Daerah"], ["PPKP now", after], "Stage", "PPKP")
-    one = st.selectbox("State to compare", sorted(v.Negeri.unique()))
-    st.altair_chart(alt.Chart(long[long.Negeri == one]).mark_bar().encode(
-        x=alt.X("Daerah:N", title=None), xOffset=alt.XOffset("Stage:N", sort=["PPKP now", after]),
-        y="PPKP:Q", color=alt.Color("Stage:N", sort=["PPKP now", after]), tooltip=["Daerah", "Stage", "PPKP"]), width="stretch")
-
-    st.subheader("Workload against posts")
-    st.altair_chart(alt.Chart(v).mark_circle(size=80).encode(
-        x="Workload %:Q", y=alt.Y(f"{after}:Q", title=f"PPKP, {after}"), color=colour,
-        tooltip=["Negeri", "Daerah", "Workload %", "PPKP now", after]).interactive(), width="stretch")
-    st.caption("Hover for a district's figures; scroll to zoom.")
+                        "Mismatched PPKP": [round((d[k] - ideal)[v.index].abs().sum() / 2) for k in ["PPKP now", "Phase 1", "Phase 2"]]})
+    bars = alt.Chart(gap).encode(x=alt.X("Stage:N", sort=None, title=None), y="Mismatched PPKP:Q")
+    st.altair_chart(bars.mark_bar() + bars.mark_text(dy=-8).encode(text="Mismatched PPKP:Q"), width="stretch")
+    st.caption("Total posts and workload stay the same. This counts posts that sit in a different district from where a pure workload split would put them. Lower is better.")
