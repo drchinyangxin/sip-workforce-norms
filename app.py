@@ -3,13 +3,50 @@ import numpy as np, pandas as pd, streamlit as st
 import altair as alt
 
 st.set_page_config(page_title="SIP PKP/PPKP norms", layout="wide")
-raw = pd.read_csv(Path(__file__).with_name("data.csv"))
-TASKS = list(raw.columns[8:28])
+base = pd.read_csv(Path(__file__).with_name("data.csv"))
+TASKS = list(base.columns[8:28])
+NUM = ["PKP", "PKP kontrak", "PPKP", "PPKP kontrak"] + TASKS
+PARENT = {"Sebauh": "Bintulu", "Bukit Mabong": "Kapit", "Telang Usan": "Miri", "Subis": "Miri", "Beluru": "Miri"}
+
+def read_excel(f):
+    """Same layout as the PKD data workbook: A Bil, B Negeri, C Daerah, D Status, G-J posts, K-AD 20 tasks."""
+    x = pd.read_excel(f, header=None)
+    if x.shape[1] < 30:
+        raise ValueError("expected at least 30 columns (A to AD)")
+    x = x[pd.to_numeric(x[0], errors="coerce").notna()]
+    if x.empty:
+        raise ValueError("no district rows found; column A needs the running number (Bil)")
+    out = x[[1, 2, 3]].astype(str).apply(lambda c: c.str.strip())
+    out.columns = ["Negeri", "Daerah", "Status PTJ"]
+    for name, col in zip(NUM, range(6, 30)):
+        n = pd.to_numeric(x[col].replace("-", 0).fillna(0), errors="coerce")
+        if n.isna().any() or (n < 0).any():
+            raise ValueError(f"'{name}' has text or negative values")
+        out[name] = n.astype(int)
+    if out.duplicated(["Negeri", "Daerah"]).any():
+        raise ValueError("a district appears twice")
+    out["Beban digabung ke"] = out["Daerah"].map(PARENT).fillna(out["Daerah"])
+    missing = set(map(tuple, out[["Negeri", "Beban digabung ke"]].values)) - set(map(tuple, out[["Negeri", "Daerah"]].values))
+    if missing:
+        raise ValueError(f"parent district missing: {missing}")
+    return out.reset_index(drop=True)
+
+st.title("PKP and PPKP distribution norms")
+st.caption("Draft for discussion. Current posts only; no PPKP crosses a state line.")
+raw, source = base, "built-in data (16/10/2026)"
+up = st.file_uploader("Upload updated data (.xlsx, same layout as the PKD data workbook, first sheet)", type="xlsx")
+if up is not None:
+    try:
+        raw, source = read_excel(up), up.name
+    except Exception as e:
+        st.error(f"Could not use {up.name}: {e}. Showing the built-in data instead.")
+st.info(f"Showing: {source}. An upload lasts for this session only.")
 HOURS = np.array([6,3,6,3,6,17.5/60,12,3,3,3,12,1.25,12,6,6,3,6,3,3,6])
 with st.sidebar:
     floor = st.number_input("Minimum PPKP per district", 0, 10, 6)
     cut = st.number_input("Phase 2 loss limit (%)", 0, 50, 5)
     gain = st.number_input("Phase 2 gain limit (%)", 0, 100, 10)
+    vac = st.number_input("Sarawak posts to fill from vacancies", 0, 50, 0, help="Only enter posts confirmed as available")
 
 raw["PPKP now"] = raw["PPKP"] + raw["PPKP kontrak"]
 raw["PKP now"] = raw["PKP"] + raw["PKP kontrak"]
@@ -30,9 +67,17 @@ def whole(q, total):
 d["Phase 2"] = d["PPKP now"]
 for name, x in d.groupby("Negeri", sort=False):
     now, idx = x["PPKP now"], x["Workload %"]
-    low = np.maximum(floor, np.ceil(now * (1 - cut / 100)))
+    total = int(now.sum()) + (vac if name == "Sarawak" else 0)
+    # A district at or below its workload share of posts never loses. If the minimum then
+    # cannot be filled, raise that state's loss limit 1% at a time until it can.
+    for limit in range(cut, 101):
+        low = np.maximum(floor, np.ceil(now * (1 - limit / 100)))
+        low = low.where(idx / idx.sum() < now / now.sum(), np.maximum(low, now))
+        if low.sum() <= total:
+            break
+    if limit > cut:
+        st.info(f"{name}: loss limit raised from {cut}% to {limit}% so every district reaches the minimum and protected districts lose nothing.")
     high = np.maximum(low, np.floor(now * (1 + gain / 100)))
-    total = int(now.sum())
     if low.sum() > total or high.sum() < total:
         st.warning(f"{name}: these limits cannot share out the posts, so Phase 2 leaves it unchanged.")
         continue
@@ -44,7 +89,12 @@ for name, x in d.groupby("Negeri", sort=False):
 
 # Phase 1: fill to the minimum, taking from the same state's districts furthest above Phase 2
 d["Phase 1"] = d["PPKP now"]
+pool = vac  # vacancies go to Sarawak districts below the minimum first
 for i in d.index[d["PPKP now"] < floor]:
+    if d.at[i, "Negeri"] == "Sarawak":
+        use = min(pool, floor - d.at[i, "Phase 1"])
+        d.at[i, "Phase 1"] += use
+        pool -= use
     while d.at[i, "Phase 1"] < floor:
         spare = (d["Phase 1"] - d["Phase 2"])[(d.Negeri == d.at[i, "Negeri"]) & (d["Phase 1"] > floor)]
         if spare.empty or spare.max() <= 0:
@@ -58,8 +108,6 @@ moved = lambda c: int(d[c].clip(lower=0).sum())
 def table(x):
     st.dataframe(x, hide_index=True, width="stretch")
 
-st.title("PKP and PPKP distribution norms")
-st.caption("Draft for discussion. Current posts only; no PPKP crosses a state line.")
 t_data, t_norm, t_p1, t_p2, t_chg, t_vis = st.tabs(["Data", "Norms", "Phase 1", "Phase 2", "Changes", "Visuals"])
 
 with t_data:
@@ -67,7 +115,7 @@ with t_data:
     a.metric("PPKP posts", f"{int(d['PPKP now'].sum()):,}")
     b.metric("PKP posts", int(d["PKP now"].sum()))
     c.metric("Districts", len(d))
-    st.subheader("Current posts (16/10/2026 data)")
+    st.subheader("Current posts")
     table(raw[["Negeri", "Daerah", "Status PTJ", "PKP", "PKP kontrak", "PPKP", "PPKP kontrak"]])
     st.subheader("Task counts")
     table(raw[["Negeri", "Daerah"] + TASKS])
@@ -83,6 +131,8 @@ with t_norm:
 **2. PPKP follow workload within each state.** For each task, a district's count is divided by the national count and multiplied by the hours per task. The 20 results are added and divided by total hours. Shares are used because count × hours gives far more hours than staff have.
 
 **3. Changes are limited to {cut}% loss and {gain}% gain.** This is a management decision to keep services running in the first year, not an official standard. Review it after 12 months.
+
+**Protection rule:** a district whose share of state workload is at least its share of state posts does not lose any. Only districts with more posts than their workload suggests can give them up. The minimum also comes first: where a state cannot meet both at {cut}%, its loss limit is raised just enough, and the app says so. With today's data this is Sarawak (7%): four districts need 15 officers, but at 5% the districts with surplus can release only 12. Filling 3 posts from vacancies (sidebar) would keep Sarawak at 5%.
 
 **4. State totals do not change.** This avoids large transfers between states, and no state geography factor is needed. Travel within a state is not measured.
 
@@ -141,63 +191,73 @@ with t_chg:
              f"{s} totals {d.loc[d.Negeri == s, 'Workload %'].sum():.3f}%, so {n} has {share:.1%} of the state's workload.")
 
 with t_vis:
-    a, b = st.columns(2)
-    one = a.selectbox("State", ["All states"] + list(d.Negeri.unique()))
-    after = b.radio("Compare today with", ["Phase 1", "Phase 2"], index=1, horizontal=True)
+    after = st.radio("Compare today with", ["Phase 1", "Phase 2"], index=1, horizontal=True)
+    names = list(d.Negeri.unique())
     v = d.copy()
-    in_state = v.groupby("Negeri")[["Workload %", "PPKP now", after]].transform("sum")
-    v["Share of state workload %"] = v["Workload %"] / in_state["Workload %"] * 100
-    v["Share of state posts today %"] = v["PPKP now"] / in_state["PPKP now"] * 100
-    v["Change (PPKP)"] = v[after] - v["PPKP now"]
-    v["Change (%)"] = (v["Change (PPKP)"] / v["PPKP now"].where(v["PPKP now"] > 0) * 100).round(1)
-    v["Result"] = np.select([v["Change (PPKP)"] > 0, v["Change (PPKP)"] < 0], ["Gains", "Loses"], "No change")
-    ideal = v["Share of state workload %"] / 100 * in_state["PPKP now"]
-    if one != "All states":
-        v = v[v.Negeri == one]
-    colour = alt.Color("Result:N", scale=alt.Scale(domain=["Gains", "Loses", "No change"], range=["#1b7f5a", "#c0504d", "#a6a6a6"]))
+    tot = v.groupby("Negeri")[["Workload %", "PPKP now"]].transform("sum")
+    v["Workload share %"] = (v["Workload %"] / tot["Workload %"] * 100).round(1)
+    v["Post share %"] = (v["PPKP now"] / tot["PPKP now"] * 100).round(1)
+    v["Change"] = v[after] - v["PPKP now"]
+    v["Change %"] = (v["Change"] / v["PPKP now"].where(v["PPKP now"] > 0) * 100).round(1)
+    v["Result"] = np.select([v.Change > 0, v.Change < 0], ["Gains", "Loses"], "No change")
+    green_red = alt.Scale(domain=["Gains", "Loses", "No change"], range=["#1b7f5a", "#c0504d", "#a6a6a6"])
+    whole_axis = alt.Axis(tickMinStep=1, format="d")
+    pick = lambda key: st.selectbox("State", names, index=names.index("Selangor") if "Selangor" in names else 0, key=key)
 
-    st.subheader("1. Today: does each district's share of posts match its share of workload?")
-    top = float(max(v["Share of state workload %"].max(), v["Share of state posts today %"].max()))
+    st.subheader("1. Today: do posts match workload?")
+    st.markdown("Each dot is a district. **Across** is its share of the state's workload, **up** is its share of the state's PPKP. "
+                "On the dashed line the two match. **Below** the line: short of officers. **Above**: more than workload suggests.")
+    s1 = pick("c1")
+    x = v[v.Negeri == s1]
+    top = float(max(x["Workload share %"].max(), x["Post share %"].max()))
     line = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(strokeDash=[4, 4], color="grey").encode(x="x:Q", y="y:Q")
-    dots = alt.Chart(v).mark_circle(size=80).encode(
-        x=alt.X("Share of state workload %:Q"), y=alt.Y("Share of state posts today %:Q"), color=colour,
-        tooltip=["Negeri", "Daerah", "Share of state workload %", "Share of state posts today %", "PPKP now", after])
+    dots = alt.Chart(x).mark_circle(size=100).encode(
+        x=alt.X("Workload share %:Q"), y=alt.Y("Post share %:Q"), color=alt.Color("Result:N", scale=green_red),
+        tooltip=["Daerah", "Workload share %", "Post share %", "PPKP now", after])
     st.altair_chart((line + dots).interactive(), width="stretch")
-    st.caption("On the line: posts match workload. Below it: fewer posts than workload suggests. Above it: more. Colour shows what changes.")
 
-    st.subheader("2. What changes, state by state")
-    g = d.assign(Gained=(d[after] - d["PPKP now"]).clip(lower=0), Lost=(d[after] - d["PPKP now"]).clip(upper=0))
-    g = g.groupby("Negeri", as_index=False)[["Gained", "Lost"]].sum().melt("Negeri", var_name="Direction", value_name="PPKP")
-    st.altair_chart(alt.Chart(g).mark_bar().encode(
-        x=alt.X("PPKP:Q", axis=alt.Axis(tickMinStep=1, format="d")), y=alt.Y("Negeri:N", title=None),
-        color=alt.Color("Direction:N", scale=alt.Scale(domain=["Gained", "Lost"], range=["#1b7f5a", "#c0504d"])),
-        tooltip=["Negeri", "Direction", "PPKP"]), width="stretch")
-    st.caption("Gains and losses inside each state cancel out. All states are shown here.")
+    st.subheader("2. How many posts move in each state?")
+    st.markdown("**Posts moved** is the number that leave some districts and go to others in the same state, "
+                "so what is gained always equals what is lost.")
+    g = v.groupby("Negeri", sort=False).agg(Districts=("Daerah", "size"), Moved=("Change", lambda c: int(c.clip(lower=0).sum())),
+                                            Gaining=("Change", lambda c: int((c > 0).sum())), Losing=("Change", lambda c: int((c < 0).sum()))).reset_index()
+    g["Note"] = np.select([g.Districts == 1, g.Moved == 0], ["Only one district, nothing to move between", "No change in this phase"], "")
+    st.altair_chart(alt.Chart(g).mark_bar().encode(x=alt.X("Moved:Q", title="Posts moved", axis=whole_axis),
+                    y=alt.Y("Negeri:N", sort="-x", title=None), tooltip=list(g.columns)), width="stretch")
+    st.dataframe(g, hide_index=True, width="stretch")
 
-    st.subheader("3. Which districts change")
-    unit = st.radio("Show change as", ["Change (PPKP)", "Change (%)"], horizontal=True)
-    m = v[v["Change (PPKP)"] != 0]
-    if m.empty:
-        st.info("No district changes here. Phase 1 only affects states with a district below the minimum.")
-    else:
-        axis = alt.Axis(tickMinStep=1, format="d") if unit == "Change (PPKP)" else alt.Axis()
-        st.altair_chart(alt.Chart(m).mark_bar().encode(
-            x=alt.X(f"{unit}:Q", axis=axis), y=alt.Y("Daerah:N", sort="-x", title=None), color=colour,
-            tooltip=["Negeri", "Daerah", "PPKP now", after, "Change (PPKP)", "Change (%)"]
-        ).properties(height=max(150, 20 * len(m))), width="stretch")
+    st.subheader("3. Which districts gain or lose?")
+    st.markdown("Gains and losses are shown separately, largest first. Hover for today's and the new figure.")
+    a, b, c = st.columns(3)
+    f = a.multiselect("States (empty means all)", names)
+    unit = b.radio("Measure", ["PPKP", "%"])
+    n_top = c.slider("Districts to show in each chart", 5, 50, 15)
+    col = "Change" if unit == "PPKP" else "Change %"
+    x = v[v.Negeri.isin(f)] if f else v
+    for title, part_x, colr, order in (("Gains", x[x.Change > 0], "#1b7f5a", "-x"), ("Losses", x[x.Change < 0], "#c0504d", "x")):
+        st.markdown(f"**{title}** ({len(part_x)} districts)")
+        if part_x.empty:
+            st.write("None for this choice.")
+            continue
+        m = part_x.sort_values(col, ascending=title == "Losses").head(n_top)
+        st.altair_chart(alt.Chart(m).mark_bar(color=colr).encode(
+            x=alt.X(f"{col}:Q", title=f"Change ({unit})", axis=whole_axis if unit == "PPKP" else alt.Axis()),
+            y=alt.Y("Daerah:N", sort=order, title=None), tooltip=["Negeri", "Daerah", "PPKP now", after, "Change", "Change %"]
+        ).properties(height=max(100, 22 * len(m))), width="stretch")
 
-    st.subheader("4. Before and after")
-    if one == "All states":
-        st.info("Choose a state at the top to compare its districts.")
-    else:
-        long = v.melt(["Daerah"], ["PPKP now", after], "Stage", "PPKP")
-        st.altair_chart(alt.Chart(long).mark_bar().encode(
-            x=alt.X("Daerah:N", title=None), xOffset=alt.XOffset("Stage:N", sort=["PPKP now", after]),
-            y="PPKP:Q", color=alt.Color("Stage:N", sort=["PPKP now", after]), tooltip=["Daerah", "Stage", "PPKP"]), width="stretch")
+    st.subheader("4. Today and after, side by side")
+    st.markdown("Two bars per district: PPKP today and after the chosen phase.")
+    x = v[v.Negeri == pick("c4")]
+    stages = ["PPKP now", after]
+    long = x.melt(["Daerah"], stages, "Stage", "PPKP")
+    st.altair_chart(alt.Chart(long).mark_bar().encode(
+        x=alt.X("Daerah:N", title=None), xOffset=alt.XOffset("Stage:N", sort=stages), y="PPKP:Q",
+        color=alt.Color("Stage:N", sort=stages), tooltip=["Daerah", "Stage", "PPKP"]), width="stretch")
 
-    st.subheader("5. Result: how many posts are still mismatched?")
-    gap = pd.DataFrame({"Stage": ["Today", "Phase 1", "Phase 2"],
-                        "Mismatched PPKP": [round((d[k] - ideal)[v.index].abs().sum() / 2) for k in ["PPKP now", "Phase 1", "Phase 2"]]})
-    bars = alt.Chart(gap).encode(x=alt.X("Stage:N", sort=None, title=None), y="Mismatched PPKP:Q")
-    st.altair_chart(bars.mark_bar() + bars.mark_text(dy=-8).encode(text="Mismatched PPKP:Q"), width="stretch")
-    st.caption("Total posts and workload stay the same. This counts posts that sit in a different district from where a pure workload split would put them. Lower is better.")
+    st.subheader("5. Does it help?")
+    st.markdown("**Posts still in the wrong place** is how many officers would have to move for every district's share of posts "
+                "to equal its share of workload (ignoring the minimum and limits). **Lower is better.**")
+    ideal = v["Workload %"] / tot["Workload %"] * tot["PPKP now"]
+    gaps = [int(round((v[k] - ideal).abs().sum() / 2)) for k in ["PPKP now", "Phase 1", "Phase 2"]]
+    for box, label, val in zip(st.columns(3), ["Today", "After Phase 1", "After Phase 2"], gaps):
+        box.metric(label, val, None if label == "Today" else val - gaps[0], delta_color="inverse")
