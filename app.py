@@ -1,5 +1,6 @@
 from pathlib import Path
 import numpy as np, pandas as pd, streamlit as st
+import altair as alt
 
 st.set_page_config(page_title="SIP PKP/PPKP norms", layout="wide")
 raw = pd.read_csv(Path(__file__).with_name("data.csv"))
@@ -59,7 +60,7 @@ def table(x):
 
 st.title("PKP and PPKP distribution norms")
 st.caption("Draft for discussion. Current posts only; no PPKP crosses a state line.")
-t_data, t_norm, t_p1, t_p2, t_chg = st.tabs(["Data", "Norms", "Phase 1", "Phase 2", "Changes"])
+t_data, t_norm, t_p1, t_p2, t_chg, t_vis = st.tabs(["Data", "Norms", "Phase 1", "Phase 2", "Changes", "Visuals"])
 
 with t_data:
     a, b, c = st.columns(3)
@@ -124,3 +125,56 @@ with t_chg:
     st.write(f"{n} carries {share:.1%} of {s}'s weighted workload. PPKP: {d.at[i,'PPKP now']} now, "
              f"{d.at[i,'Phase 1']} after Phase 1, {d.at[i,'Phase 2']} after Phase 2.")
     st.bar_chart(pd.Series(part[i] / part[i].sum() * 100, index=TASKS, name="% of district workload"), horizontal=True)
+
+    st.subheader("How the workload % is calculated")
+    st.latex(r"\text{Workload \%}=\frac{\sum_{t=1}^{20}\left(\frac{\text{district count}_t}{\text{national count}_t}\times\text{hours}_t\right)}{\sum_{t=1}^{20}\text{hours}_t}\times100")
+    st.markdown("""
+- **Share of each task:** counts differ hugely between tasks, so each district is compared with the national total for the same task.
+- **Weighted by hours:** a share of a longer task counts for more. Hours are midpoints of the template's time bands (more than 1 day is assumed to be 12).
+- **Divided by total hours:** all districts together add up to 100%.
+- **Used within the state:** district % ÷ state %, then the minimum and the loss and gain limits apply, so the final share of posts can differ.
+""")
+    calc = pd.DataFrame({"Task": TASKS, "District count": W[i], "National count": W.sum(0),
+                         "Share %": W[i] / W.sum(0) * 100, "Hours": HOURS, "Share x hours": part[i]})
+    table(calc.round(3))
+    st.write(f"**{n}:** {part[i].sum():.3f} ÷ {HOURS.sum():.2f} × 100 = **{d.at[i,'Workload %']:.3f}%** of national workload. "
+             f"{s} totals {d.loc[d.Negeri == s, 'Workload %'].sum():.3f}%, so {n} has {share:.1%} of the state's workload.")
+
+with t_vis:
+    a, b = st.columns(2)
+    states = a.multiselect("States (empty means all)", list(d.Negeri.unique()))
+    after = b.radio("Compare today with", ["Phase 1", "Phase 2"], index=1, horizontal=True)
+    v = d[d.Negeri.isin(states)] if states else d
+    v = v.assign(Change=v[after] - v["PPKP now"],
+                 Result=np.select([v[after] > v["PPKP now"], v[after] < v["PPKP now"]], ["Gains", "Loses"], "No change"))
+    colour = alt.Color("Result:N", scale=alt.Scale(domain=["Gains", "Loses", "No change"], range=["#1b7f5a", "#c0504d", "#a6a6a6"]))
+    a, b, c = st.columns(3)
+    a.metric("Districts gaining", int((v.Change > 0).sum()))
+    b.metric("Districts losing", int((v.Change < 0).sum()))
+    c.metric("PPKP who would move", int(v.Change.clip(lower=0).sum()))
+
+    st.subheader("Are posts closer to workload?")
+    ideal = d["Workload %"] / d.groupby("Negeri")["Workload %"].transform("sum") * d.groupby("Negeri")["PPKP now"].transform("sum")
+    gap = pd.DataFrame({"Stage": ["Today", "Phase 1", "Phase 2"],
+                        "Posts out of line": [round((d[k] - ideal)[v.index].abs().sum() / 2) for k in ["PPKP now", "Phase 1", "Phase 2"]]})
+    st.altair_chart(alt.Chart(gap).mark_bar().encode(x=alt.X("Stage:N", sort=None), y="Posts out of line:Q", tooltip=list(gap.columns)), width="stretch")
+    st.caption("Half the total distance between each district's PPKP and a pure workload split within its state, without minimum or limits. Lower is closer.")
+
+    st.subheader("Change by district")
+    moved_v = v[v.Change != 0]
+    st.altair_chart(alt.Chart(moved_v).mark_bar().encode(
+        x="Change:Q", y=alt.Y("Daerah:N", sort="-x", title=None), color=colour,
+        tooltip=["Negeri", "Daerah", "PPKP now", after, "Change"]).properties(height=max(200, 18 * len(moved_v))), width="stretch")
+
+    st.subheader("Today and after, district by district")
+    long = v.melt(["Negeri", "Daerah"], ["PPKP now", after], "Stage", "PPKP")
+    one = st.selectbox("State to compare", sorted(v.Negeri.unique()))
+    st.altair_chart(alt.Chart(long[long.Negeri == one]).mark_bar().encode(
+        x=alt.X("Daerah:N", title=None), xOffset=alt.XOffset("Stage:N", sort=["PPKP now", after]),
+        y="PPKP:Q", color=alt.Color("Stage:N", sort=["PPKP now", after]), tooltip=["Daerah", "Stage", "PPKP"]), width="stretch")
+
+    st.subheader("Workload against posts")
+    st.altair_chart(alt.Chart(v).mark_circle(size=80).encode(
+        x="Workload %:Q", y=alt.Y(f"{after}:Q", title=f"PPKP, {after}"), color=colour,
+        tooltip=["Negeri", "Daerah", "Workload %", "PPKP now", after]).interactive(), width="stretch")
+    st.caption("Hover for a district's figures; scroll to zoom.")
